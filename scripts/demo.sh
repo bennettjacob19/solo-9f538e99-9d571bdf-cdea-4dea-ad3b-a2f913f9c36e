@@ -61,3 +61,45 @@ curl -sS -X POST "$BASE/api/v1/rounds/retry" -H 'Content-Type: application/json'
 echo
 echo "== 5. 最终状态查询 =="
 curl -sS "$BASE/api/v1/status" | python3 -m json.tool
+
+echo
+echo "== 6. gzip 单层仓库直发：两组上限与断流重试 =="
+curl -sS -X POST "$BASE/api/v1/admin/reset" >/dev/null
+echo "-- 6a. 只够读一遍 + 暂存放得下（128B 原层 -> 26B gzip，暂存发送）--"
+F="$(req 5_gzip_staged)"
+curl -sS -X POST "$BASE/api/v1/rounds" -H 'Content-Type: application/json' --data-binary "@$F" \
+  | python3 -c "
+import json,sys
+b=json.load(sys.stdin)
+print('status=',b['status'],'sent=',b['sources']['registry']['sent'])
+print('attempt:', {k:b['attempts'][-1][k] for k in ('registry_read_bytes','staging_peak_bytes')})
+print('gzip_attempts:', b['gzip_attempts'])
+"
+curl -sS -X POST "$BASE/api/v1/admin/reset" >/dev/null
+echo "-- 6b. 够读两遍 + 暂存为 0（流式发送）--"
+F="$(req 6_gzip_streamed)"
+curl -sS -X POST "$BASE/api/v1/rounds" -H 'Content-Type: application/json' --data-binary "@$F" \
+  | python3 -c "
+import json,sys
+b=json.load(sys.stdin)
+print('status=',b['status'],'sent=',b['sources']['registry']['sent'])
+print('attempt:', {k:b['attempts'][-1][k] for k in ('registry_read_bytes','staging_peak_bytes')})
+print('gzip_attempts:', b['gzip_attempts'])
+"
+curl -sS -X POST "$BASE/api/v1/admin/reset" >/dev/null
+echo "-- 6c. gzip 断流 10B 后重试 --"
+F="$(req 7_gzip_interrupt)"
+curl -sS -X POST "$BASE/api/v1/rounds" -H 'Content-Type: application/json' --data-binary "@$F" \
+  | python3 -c "
+import json,sys
+b=json.load(sys.stdin)
+print('first status=',b['status'],'sent=',b['sources']['registry']['sent'])
+print('interrupted:', b['attempts'][-1]['interrupted_transfer'])
+"
+curl -sS -X POST "$BASE/api/v1/rounds/retry" -H 'Content-Type: application/json' --data '{}' \
+  | python3 -c "
+import json,sys
+b=json.load(sys.stdin)
+print('retry status=',b['status'],'mode=',b['mode'],'sent=',b['sources']['registry']['sent'])
+print('attempts:', [(a['attempt'],a['status'],a['registry_read_bytes'],a['staging_peak_bytes']) for a in b['attempts']])
+"

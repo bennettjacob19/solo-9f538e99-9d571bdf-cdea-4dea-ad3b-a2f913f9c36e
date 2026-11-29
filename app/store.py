@@ -16,8 +16,10 @@ import hashlib
 import os
 import re
 import tempfile
+import zlib
 from dataclasses import dataclass
 
+from .compression import GZIP_CHUNK_SIZE, iter_compressed
 from .errors import PreheatError
 from .models import MAX_NODES
 
@@ -25,6 +27,8 @@ NODE_RE = re.compile(r"^node-[0-3]$")
 #: 传输分块大小（字节）。刻意取小值，使 fail_after_bytes 的中断语义可被精确演练。
 CHUNK_SIZE = 64
 REGISTRY = "registry"
+#: 接收端还原 gzip 时的分块大小（固定流式缓冲，不计入发送端暂存上限）
+RESTORE_CHUNK_SIZE = 64
 
 
 @dataclass(frozen=True)
@@ -34,6 +38,31 @@ class TransferResult:
     digest: str
     size: int
     bytes_sent: int
+    completed: bool
+    interrupted: bool
+    mode: str = "raw"
+
+
+@dataclass(frozen=True)
+class GzipTransferResult:
+    """仓库直发单层 gzip 的实际执行结果。"""
+
+    source: str
+    destination: str
+    digest: str
+    size: int
+    wire_bytes_sent: int
+    completed: bool
+    interrupted: bool
+    mode: str  # staged | streamed
+    raw_bytes_read: int = 0
+
+
+@dataclass(frozen=True)
+class RestoreResult:
+    digest: str
+    size: int
+    wire_size: int
     completed: bool
     interrupted: bool
 
@@ -113,6 +142,13 @@ class LocalStore:
 
     # ---------- 传输 ----------
 
+    def _emit_wire(self, dst, out: bytes, bytes_sent: int) -> int:
+        """把一段线格式字节写入接收端 .part，返回新的已发字节数。"""
+        dst.write(out)
+        dst.flush()
+        os.fsync(dst.fileno())
+        return bytes_sent + len(out)
+
     def transfer(
         self,
         source: str,
@@ -177,6 +213,141 @@ class LocalStore:
             raise PreheatError("传输后校验失败: SHA-256 校验失败")
         os.replace(part_path, dst_path)
         return TransferResult(source, destination, digest, size, bytes_sent, True, False)
+
+    def gzip_transfer(
+        self,
+        destination: str,
+        digest: str,
+        size: int,
+        *,
+        fail_after: int | None = None,
+        premeasured=None,
+    ) -> tuple[GzipTransferResult, str]:
+        """以 gzip 线格式把仓库单层直发到 destination（单层仓库直发专用）。
+
+        发送前必须已有完整 gzip 长度（由 :mod:`app.compression` 发前计量给出）；
+        ``premeasured`` 的 ``mode=staged`` 时直接发送暂存正文，否则按失败阈值
+        重新流式压缩。``fail_after`` 按 **gzip 线格式字节** 计，断流后接收端丢弃半成品，
+        返回实际写出的 gzip 字节数供扣账。返回 ``(结果, gzip_sha256)``。
+        """
+        if destination == REGISTRY:
+            raise PreheatError("仓库只出不进，不能作为传输目标")
+        self.require_node(destination)
+        src_path = self._blob_path(REGISTRY, digest)
+        if not os.path.isfile(src_path):
+            raise PreheatError(f"仓库中不存在层 {digest[:12]}…，无法 gzip 直发")
+
+        dst_path = self._blob_path(destination, digest)
+        # 幂等：目标已持有完整且校验通过的层，不再消耗额度、也不再读仓库
+        if self.has_valid_layer(destination, digest, size):
+            return (
+                GzipTransferResult(
+                    REGISTRY, destination, digest, size, 0, True, False, "staged",
+                    raw_bytes_read=0,
+                ),
+                hashlib.sha256(b"").hexdigest(),
+            )
+
+        part_path = f"{dst_path}.part"
+        if os.path.exists(part_path):
+            os.remove(part_path)
+
+        if premeasured is not None and premeasured.staged_body is not None:
+            source_iter = [(premeasured.staged_body, 0)]
+            mode = "staged"
+        else:
+            source_iter = iter_compressed(src_path)
+            mode = "streamed"
+
+        wire_digest = hashlib.sha256()
+        bytes_sent = 0
+        raw_read_streamed = 0
+        interrupted = False
+        with open(part_path, "wb") as dst:
+            for out, raw in source_iter:
+                raw_read_streamed += raw
+                if not out:
+                    continue
+                if fail_after is not None and bytes_sent >= fail_after:
+                    interrupted = True
+                    break
+                if fail_after is not None and bytes_sent + len(out) > fail_after:
+                    out = out[: max(0, fail_after - bytes_sent)]
+                    if out:
+                        wire_digest.update(out)
+                        bytes_sent = self._emit_wire(dst, out, bytes_sent)
+                    interrupted = True
+                    break
+                wire_digest.update(out)
+                bytes_sent = self._emit_wire(dst, out, bytes_sent)
+
+        if interrupted:
+            os.remove(part_path)
+            return (
+                GzipTransferResult(
+                    REGISTRY, destination, digest, size, bytes_sent, False, True, mode,
+                    raw_bytes_read=raw_read_streamed,
+                ),
+                wire_digest.hexdigest(),
+            )
+
+        # 接收端用实收 gzip 还原原层，长度 + SHA-256 校验通过后才发布
+        raw_part = f"{part_path}.restore"
+        if not self.restore_gzip_part(part_path, raw_part, digest, size):
+            os.remove(part_path)
+            if os.path.exists(raw_part):
+                os.remove(raw_part)
+            raise PreheatError("gzip 接收端还原校验失败，已丢弃半成品")
+        os.remove(part_path)
+        # 发布的是还原后的原层，不是 gzip 线格式
+        os.replace(raw_part, dst_path)
+        return (
+            GzipTransferResult(
+                REGISTRY, destination, digest, size, bytes_sent, True, False, mode,
+                raw_bytes_read=raw_read_streamed,
+            ),
+            wire_digest.hexdigest(),
+        )
+
+    def restore_gzip_part(
+        self, gzip_part_path: str, raw_out_path: str, digest: str, size: int
+    ) -> bool:
+        """把接收到的 gzip 正文流式还原为原层写入 ``raw_out_path`` 并校验。
+
+        边解压边写、边算长度与 SHA-256；只有两项都匹配才返回 True，
+        调用方随后才把还原文件原子改名发布。解压失败/长度不符/摘要不符均返回 False
+        （还原文件保留给调用方清理）。
+        """
+        decomp = zlib.decompressobj(31)
+        raw_size = 0
+        raw_digest = hashlib.sha256()
+        try:
+            with open(gzip_part_path, "rb") as src, open(raw_out_path, "wb") as out:
+                while True:
+                    chunk = src.read(RESTORE_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    data = decomp.decompress(chunk)
+                    if data:
+                        out.write(data)
+                        raw_size += len(data)
+                        raw_digest.update(data)
+                    if decomp.eof:
+                        # gzip 尾部之后不应再有字节：本块剩余与文件剩余都必须为空
+                        if decomp.unused_data or src.read(1):
+                            return False
+                        break
+                if not decomp.eof:
+                    return False
+                # 刷新解压器内部缓冲
+                tail = decomp.flush()
+                if tail:
+                    out.write(tail)
+                    raw_size += len(tail)
+                    raw_digest.update(tail)
+        except zlib.error:
+            return False
+        return raw_size == size and raw_digest.hexdigest() == digest
 
     # ---------- 管理 ----------
 

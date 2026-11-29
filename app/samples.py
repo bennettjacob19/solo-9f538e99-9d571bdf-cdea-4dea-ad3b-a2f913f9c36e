@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 
+from .compression import gzip_size
 from .store import REGISTRY, LocalStore
 
 SAMPLE_LAYER_SIZES = [128, 200, 256, 300, 512]
@@ -39,6 +40,10 @@ def sample_requests(manifest: list[dict]) -> dict[str, dict]:
     d = [item["digest"] for item in manifest]
     s = [item["size"] for item in manifest]
     total = sum(s)
+    # gzip 单层直发样例：用最小层 128B，确定性压缩后固定为 26B
+    gz_layer = {"digest": d[0], "size": s[0]}
+    gz_wire = gzip_size(build_payloads()[0][1])
+    gz_interrupt_after = 10
 
     return {
         # 1) 直达：仓库额度充足，全部层直发 node-0
@@ -98,6 +103,37 @@ def sample_requests(manifest: list[dict]) -> dict[str, dict]:
                 "transfer_index": 0,
                 "fail_after_bytes": 50,
             },
+        },
+        # 5) gzip 只够读一遍但能暂存压缩件：读 128B 算出 26B gzip，暂存后发送
+        "5_gzip_staged": {
+            "layers": [gz_layer],
+            "target_node": "node-0",
+            "direction": "registry_to_node",
+            "caps": {REGISTRY: total + 100, "node-0": 0, "node-1": 0, "node-2": 0, "node-3": 0},
+            "mode": "gzip",
+            "max_registry_read_bytes": s[0],      # 恰好只够读一遍
+            "max_staged_bytes": gz_wire,          # 恰好放得下整份 gzip
+        },
+        # 6) gzip 够读两遍但暂存上限为 0：发前计量读一遍，发送时重读一遍流式压缩
+        "6_gzip_streamed": {
+            "layers": [gz_layer],
+            "target_node": "node-0",
+            "direction": "registry_to_node",
+            "caps": {REGISTRY: total + 100, "node-0": 0, "node-1": 0, "node-2": 0, "node-3": 0},
+            "mode": "gzip",
+            "max_registry_read_bytes": 2 * s[0],  # 够读两遍
+            "max_staged_bytes": 0,                # 完全不暂存
+        },
+        # 7) gzip 断流：写出 10B gzip 后断流，再 retry 沿用 gzip 与剩余发送余额
+        "7_gzip_interrupt": {
+            "layers": [gz_layer],
+            "target_node": "node-0",
+            "direction": "registry_to_node",
+            "caps": {REGISTRY: gz_wire + 100, "node-0": 0, "node-1": 0, "node-2": 0, "node-3": 0},
+            "mode": "gzip",
+            "max_registry_read_bytes": 2 * s[0],
+            "max_staged_bytes": 0,
+            "interrupt": {"transfer_index": 0, "fail_after_bytes": gz_interrupt_after},
         },
     }
 

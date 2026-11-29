@@ -16,6 +16,8 @@ DIGEST_RE = re.compile(r"^(?:sha256:)?[0-9a-f]{64}$")
 
 Direction = Literal["registry_to_node", "node_to_node", "both"]
 NodeId = str
+#: 单层直发模式：raw=原样直发，gzip=仓库直发的单层允许 gzip 压缩传输
+TransferMode = Literal["raw", "gzip"]
 
 
 def normalize_digest(value: str) -> str:
@@ -77,6 +79,24 @@ class RoundRequest(BaseModel):
         "命中的链路不参与规划，可用于强制走中转节点",
     )
     interrupt: InterruptSpec | None = Field(None, description="可选：模拟某笔传输中途断流")
+    mode: TransferMode = Field(
+        "raw",
+        description="传输模式：raw=原样直发；gzip=单层仓库直发允许 gzip 压缩传输"
+        "（仅支持 registry 直发单层，接收端还原原层并通过长度与 SHA-256 校验后发布，"
+        "按 gzip 实发字节扣账）",
+    )
+    max_registry_read_bytes: int | None = Field(
+        None,
+        ge=0,
+        description="gzip 模式下每次尝试允许从仓库原文件读出的字节数上限；null 表示不限。"
+        "发前计量至少需完整读一遍原层，暂存放不下时还需再读一遍用于流式发送",
+    )
+    max_staged_bytes: int | None = Field(
+        None,
+        ge=0,
+        description="gzip 模式下压缩正文的暂存上限（字节）；null 表示不限。"
+        "留待发送的压缩正文全部计入，固定大小的流式读写缓冲不计",
+    )
 
     @field_validator("caps")
     @classmethod
@@ -135,13 +155,25 @@ class PlanTransferView(BaseModel):
     destination: str
     digest: str
     size: int
+    mode: TransferMode = Field("raw", description="该笔传输的线格式")
+    wire_size: int | None = Field(None, description="gzip 模式下计划发送的 gzip 正文长度")
+    staging_peak: int | None = Field(None, description="gzip 模式发前计量得到的暂存高水位")
+    read_bytes: int | None = Field(None, description="gzip 模式发前计量读出的仓库原文件字节数")
+    note: str | None = None
 
 
 class AttemptReport(BaseModel):
     attempt: int
-    status: Literal["completed", "interrupted"]
+    status: Literal["completed", "interrupted", "infeasible"]
     transfers: list[dict]
     interrupted_transfer: dict | None = None
+    mode: TransferMode = "raw"
+    gzip_attempts: list[dict] = Field(
+        default_factory=list,
+        description="gzip 模式的逐层尝试记录：仓库实读字节、gzip 实发字节、暂存峰值、代价与模式",
+    )
+    registry_read_bytes: int = Field(0, description="本次尝试从仓库原文件实际读出的字节数")
+    staging_peak_bytes: int = Field(0, description="本次尝试压缩正文暂存峰值（字节）")
 
 
 class RoundResponse(BaseModel):
@@ -156,6 +188,10 @@ class RoundResponse(BaseModel):
     attempts: list[AttemptReport] = Field(..., description="各次尝试（含中断）的实际执行记录")
     nodes: list[NodeStatus]
     sources: dict[str, SourceUsage]
+    mode: TransferMode = "raw"
+    gzip_attempts: list[dict] = Field(
+        default_factory=list, description="gzip 模式本轮逐层尝试记录（含历次尝试）"
+    )
     note: str | None = None
 
 
@@ -170,3 +206,9 @@ class StatusResponse(BaseModel):
     nodes: list[NodeStatus]
     sources: dict[str, SourceUsage]
     attempts: list[AttemptReport]
+    mode: TransferMode = "raw"
+    max_registry_read_bytes: int | None = None
+    max_staged_bytes: int | None = None
+    gzip_attempts: list[dict] = Field(
+        default_factory=list, description="gzip 模式本轮逐层尝试记录（含历次尝试）"
+    )
